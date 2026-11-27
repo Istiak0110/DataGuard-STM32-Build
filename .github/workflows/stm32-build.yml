@@ -1,0 +1,39 @@
+
+name: DataGuard STM32F103C8 compile
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Configure STM32 board index
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls \
+            https://github.com/stm32duino/BoardManagerFiles/raw/main/package_stmicroelectronics_index.json
+
+      - name: Install STM32 platform
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install STMicroelectronics:stm32@3.1.0
+
+      - name: Compile Blue Pill firmware
+        run: |
+          arduino-cli compile \
+            --fqbn STMicroelectronics:stm32:GenF1:pnum=GENERIC_F103C8TX \
+            --verbose \
+            DataGuard_STM32_BuildTest
+
+      - name: Build completed
+        run: echo "DataGuard STM32 compile passed"
