@@ -1,4 +1,3 @@
-
 name: DataGuard STM32F103C8 compile
 
 on:
@@ -28,7 +27,11 @@ jobs:
           arduino-cli core update-index
           arduino-cli core install STMicroelectronics:stm32@3.1.0
 
-      - name: Compile Blue Pill firmware
+      - name: Install logging libraries
+        run: |
+          arduino-cli lib install "SD" "DHT sensor library" "Adafruit Unified Sensor"
+
+      - name: Compile DataGuard STM32 logger
         run: |
           arduino-cli compile \
             --fqbn STMicroelectronics:stm32:GenF1:pnum=GENERIC_F103C8TX \
@@ -36,4 +39,4 @@ jobs:
             DataGuard_v07_STM32_Cloud_Build/DataGuard_STM32_BuildTest
 
       - name: Build completed
-        run: echo "DataGuard STM32 compile passed"
+        run: echo "DataGuard STM32 binary logger compiled"
