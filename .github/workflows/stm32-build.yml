@@ -33,7 +33,7 @@ jobs:
           arduino-cli compile \
             --fqbn STMicroelectronics:stm32:GenF1:pnum=GENERIC_F103C8TX \
             --verbose \
-            DataGuard_STM32_BuildTest
+            DataGuard_v07_STM32_Cloud_Build/DataGuard_STM32_BuildTest
 
       - name: Build completed
         run: echo "DataGuard STM32 compile passed"
