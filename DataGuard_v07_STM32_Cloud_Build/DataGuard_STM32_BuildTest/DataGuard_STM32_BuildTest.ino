@@ -1,8 +1,9 @@
 
 // ============================================================
-// DataGuard v0.7.2
+// DataGuard v0.7.3
 // STM32F103C8T6 Blue Pill
-// Binary CRC32 Data Logger with LED Diagnostics
+// Binary CRC32 Data Logger
+// LED Diagnostics + Explicit SPI Configuration
 // ============================================================
 
 #include <Arduino.h>
@@ -39,6 +40,10 @@ static const uint8_t MAX_SEGMENTS = 20;
 static const uint32_t MAX_U32 = 0xFFFFFFFFUL;
 
 static const uint32_t SD_CS_PIN = PA4;
+static const uint32_t SD_SCK_PIN = PA5;
+static const uint32_t SD_MISO_PIN = PA6;
+static const uint32_t SD_MOSI_PIN = PA7;
+
 static const uint32_t DHT_DATA_PIN = PB0;
 static const uint32_t DIAG_LED = PC13;
 
@@ -437,16 +442,31 @@ void setup() {
 
   // ----------------------------------------------------------
   // STAGE 2: MICROSD INITIALIZATION
+  // UPDATED IN v0.7.3
   // ----------------------------------------------------------
 
   diagnosticStage = 2;
 
+  // Keep the MicroSD card deselected
+  // before initializing the SPI bus.
+
   pinMode(SD_CS_PIN, OUTPUT);
 
-  // STM32F103 SPI1 default pins:
-  // SCK  = PA5
-  // MISO = PA6
-  // MOSI = PA7
+  digitalWrite(SD_CS_PIN, HIGH);
+
+  // Explicit STM32 SPI1 pin configuration.
+
+  SPI.setMOSI(SD_MOSI_PIN);
+  SPI.setMISO(SD_MISO_PIN);
+  SPI.setSCLK(SD_SCK_PIN);
+
+  SPI.begin();
+
+  // Allow additional MicroSD startup time.
+
+  delay(500);
+
+  // Initialize MicroSD card.
 
   if (!SD.begin(SD_CS_PIN)) {
 
@@ -546,5 +566,5 @@ void loop() {
 }
 
 // ============================================================
-// END OF DATAGUARD v0.7.2
+// END OF DATAGUARD v0.7.3
 // ============================================================
