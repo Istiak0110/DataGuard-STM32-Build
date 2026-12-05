@@ -36,7 +36,27 @@ jobs:
           arduino-cli compile \
             --fqbn STMicroelectronics:stm32:GenF1:pnum=GENERIC_F103C8TX \
             --verbose \
+            --output-dir build \
             DataGuard_v07_STM32_Cloud_Build/DataGuard_STM32_BuildTest
+
+      - name: Check compiled firmware
+        run: |
+          ls -lh build/
+          BIN="build/DataGuard_STM32_BuildTest.ino.bin"
+          test -f "$BIN"
+          SIZE=$(stat -c%s "$BIN")
+          echo "Firmware size: $SIZE bytes"
+          test "$SIZE" -gt 0
+          test "$SIZE" -le 65536
+          sha256sum "$BIN"
+
+      - name: Upload DataGuard firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: DataGuard-v0.7.1-STM32F103C8
+          path: build/
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Build completed
         run: echo "DataGuard STM32 binary logger compiled"
