@@ -3,7 +3,7 @@ name: DataGuard STM32F103C8 compile
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, add-oled-display]
 
 jobs:
   build:
@@ -29,7 +29,7 @@ jobs:
 
       - name: Install logging libraries
         run: |
-          arduino-cli lib install "SD" "DHT sensor library" "Adafruit Unified Sensor"
+          arduino-cli lib install "SD" "DHT sensor library" "Adafruit Unified Sensor" "Adafruit GFX Library" "Adafruit SSD1306"
 
       - name: Compile DataGuard STM32 logger
         run: |
@@ -53,7 +53,7 @@ jobs:
       - name: Upload DataGuard firmware
         uses: actions/upload-artifact@v4
         with:
-          name: DataGuard-v0.7.1-STM32F103C8
+          name: DataGuard-v0.8.0-STM32F103C8
           path: build/
           if-no-files-found: error
           retention-days: 30

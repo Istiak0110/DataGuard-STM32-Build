@@ -1,15 +1,19 @@
 
 // ============================================================
-// DataGuard v0.7.3
+// DataGuard v0.8.0
 // STM32F103C8T6 Blue Pill
 // Binary CRC32 Data Logger
 // LED Diagnostics + Explicit SPI Configuration
+// SSD1306 OLED Status Display
 // ============================================================
 
 #include <Arduino.h>
 #include <SPI.h>
 #include <SD.h>
 #include <DHT.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -31,6 +35,12 @@
 // GND  -> GND
 // VCC  -> Appropriate module supply voltage
 
+// SSD1306 OLED 128x64 (optional):
+// VCC  -> 3.3V
+// GND  -> GND
+// SCL  -> PB6
+// SDA  -> PB7
+
 // Onboard Green LED:
 // PC13 (Active LOW)
 
@@ -47,7 +57,25 @@ static const uint32_t SD_MOSI_PIN = PA7;
 static const uint32_t DHT_DATA_PIN = PB0;
 static const uint32_t DIAG_LED = PC13;
 
+static const uint32_t OLED_SCL_PIN = PB6;
+static const uint32_t OLED_SDA_PIN = PB7;
+static const uint32_t OLED_I2C_HZ = 400000UL;
+static const uint8_t OLED_WIDTH = 128;
+static const uint8_t OLED_HEIGHT = 64;
+
+// Samples to wait before looking for a missing OLED again.
+static const uint32_t OLED_RETRY_SAMPLES = 4UL;
+
 static DHT dht(DHT_DATA_PIN, DHT22);
+
+static Adafruit_SSD1306 oled(
+  OLED_WIDTH,
+  OLED_HEIGHT,
+  &Wire,
+  -1,
+  OLED_I2C_HZ,
+  OLED_I2C_HZ
+);
 
 // ============================================================
 // 2. SYSTEM VARIABLES
@@ -63,6 +91,204 @@ static char activeFile[13];
 
 static uint8_t diagnosticStage = 1;
 
+static bool oledReady = false;
+static uint8_t oledAddress = 0;
+
+// ============================================================
+// OLED STATUS DISPLAY (ADDED IN v0.8.0)
+// ============================================================
+
+// The display is optional and never stops logging.
+// After the first I2C error it is switched off, so a loose
+// wire costs one short timeout instead of one per transfer.
+
+static bool oledAnswers(uint8_t address) {
+
+  Wire.beginTransmission(address);
+
+  return Wire.endTransmission() == 0;
+}
+
+// Sends the frame buffer and stops at the first I2C error.
+// Adafruit's display() does not report errors.
+
+static void flushDisplay() {
+
+  const uint8_t window[] = {
+
+    0x00,
+    SSD1306_PAGEADDR, 0, (OLED_HEIGHT / 8) - 1,
+    SSD1306_COLUMNADDR, 0, OLED_WIDTH - 1
+  };
+
+  Wire.beginTransmission(oledAddress);
+  Wire.write(window, sizeof(window));
+
+  if (Wire.endTransmission() != 0) {
+
+    oledReady = false;
+    return;
+  }
+
+  const uint8_t *frame = oled.getBuffer();
+  const uint16_t total = (uint16_t)OLED_WIDTH * OLED_HEIGHT / 8;
+  const uint8_t chunk = 16;
+
+  for (uint16_t i = 0; i < total; i += chunk) {
+
+    Wire.beginTransmission(oledAddress);
+    Wire.write((uint8_t)0x40);
+    Wire.write(frame + i, chunk);
+
+    if (Wire.endTransmission() != 0) {
+
+      oledReady = false;
+      return;
+    }
+  }
+}
+
+static void startDisplay() {
+
+  oledReady = false;
+
+  Wire.setSDA(OLED_SDA_PIN);
+  Wire.setSCL(OLED_SCL_PIN);
+  Wire.begin();
+  Wire.setClock(OLED_I2C_HZ);
+
+  if (oledAnswers(0x3C)) {
+
+    oledAddress = 0x3C;
+
+  } else if (oledAnswers(0x3D)) {
+
+    oledAddress = 0x3D;
+
+  } else {
+
+    return;
+  }
+
+  oledReady = oled.begin(
+    SSD1306_SWITCHCAPVCC,
+    oledAddress,
+    false,
+    false
+  );
+
+  if (!oledReady) {
+
+    return;
+  }
+
+  // Replace the random pixels the OLED shows after power-up.
+
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);
+  oled.println(F("DataGuard v0.8.0"));
+  oled.println(F("Starting..."));
+
+  flushDisplay();
+}
+
+static void showHalt(const __FlashStringHelper *message) {
+
+  if (!oledReady) {
+
+    return;
+  }
+
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextWrap(true);
+  oled.setCursor(0, 0);
+
+  oled.setTextSize(2);
+  oled.println(F("STOPPED"));
+
+  oled.setTextSize(1);
+  oled.print(F("Stage "));
+  oled.println(diagnosticStage);
+  oled.println(message);
+
+  if (diagnosticStage == 2) {
+
+    oled.println(F("Check SD 5V + card,"));
+    oled.println(F("then press RESET"));
+  }
+
+  flushDisplay();
+}
+
+static void showReading(
+  bool valid,
+  float temperature,
+  float humidity
+) {
+
+  if (!oledReady) {
+
+    if (attempts % OLED_RETRY_SAMPLES != 0) {
+
+      return;
+    }
+
+    Wire.end();
+    startDisplay();
+
+    if (!oledReady) {
+
+      return;
+    }
+  }
+
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextWrap(false);
+
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);
+  oled.print(F("DataGuard  "));
+  oled.print(activeFile);
+
+  oled.setTextSize(2);
+  oled.setCursor(0, 12);
+
+  if (valid) {
+
+    oled.print(F("T "));
+    oled.print(temperature, 1);
+    oled.print(F(" C"));
+
+    oled.setCursor(0, 30);
+    oled.print(F("H "));
+    oled.print(humidity, 1);
+    oled.print(F(" %"));
+
+  } else {
+
+    oled.print(F("DHT22"));
+    oled.setCursor(0, 30);
+    oled.print(F("NO DATA"));
+  }
+
+  oled.setTextSize(1);
+  oled.setCursor(0, 48);
+  oled.print(F("Saved "));
+  oled.print(lastId);
+
+  oled.setCursor(0, 56);
+  oled.print(F("Err "));
+  oled.print(sensorErrors);
+  oled.print(F("  Missed "));
+  oled.print(missedDeadlines);
+
+  flushDisplay();
+}
+
 // ============================================================
 // 3. LED FAILURE DIAGNOSTICS
 // ============================================================
@@ -76,9 +302,9 @@ static uint8_t diagnosticStage = 1;
 
 static void halt(const __FlashStringHelper *message) {
 
-  (void)message;
-
   digitalWrite(DIAG_LED, HIGH);
+
+  showHalt(message);
 
   delay(1000);
 
@@ -466,6 +692,10 @@ void setup() {
 
   delay(500);
 
+  // Start the OLED first, so an SD failure can be shown.
+
+  startDisplay();
+
   // Initialize MicroSD card.
 
   if (!SD.begin(SD_CS_PIN)) {
@@ -532,6 +762,8 @@ void loop() {
 
     ++sensorErrors;
 
+    showReading(false, 0.0f, 0.0f);
+
     return;
   }
 
@@ -563,8 +795,12 @@ void loop() {
   // Advance sequence only after successful verification.
 
   lastId = id;
+
+  // The record is already safe on the card here.
+
+  showReading(true, temperature, humidity);
 }
 
 // ============================================================
-// END OF DATAGUARD v0.7.3
+// END OF DATAGUARD v0.8.0
 // ============================================================
