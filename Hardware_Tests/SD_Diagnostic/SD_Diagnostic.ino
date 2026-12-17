@@ -33,6 +33,15 @@ static volatile uint32_t * const R = (volatile uint32_t *)0x20004800;
 // 13 bytes 510,511 of block 0 as 16-bit value (0x55AA expected for a formatted card)
 // 14 run counter
 // 15 SPI clock in Hz
+// Line test on MISO (PA6), done once at start-up before SPI is enabled.
+// Each value = number of "1" readings out of 64 samples:
+// 16 CS high, internal pull-up on MISO
+// 17 CS high, internal pull-down on MISO
+// 18 CS low,  internal pull-up on MISO
+// 19 CS low,  internal pull-down on MISO
+// Reading guide: pull-up and pull-down counts that DIFFER (64 vs 0) mean the
+// MISO line is floating (not driven by the module). Equal counts mean the module
+// drives or holds the line, so power, ground and the MISO wire reach the module.
 
 static void csLow()  { digitalWrite(SD_CS_PIN, LOW); }
 static void csHigh() { digitalWrite(SD_CS_PIN, HIGH); SPI.transfer(0xFF); }
@@ -147,9 +156,31 @@ static void runTest() {
   R[0] = 0xD1A600FFUL;
 }
 
+static uint32_t sampleMiso(uint32_t mode) {
+  pinMode(SD_MISO_PIN, mode);
+  delay(2);
+  uint32_t ones = 0;
+  for (uint8_t i = 0; i < 64; ++i) {
+    ones += digitalRead(SD_MISO_PIN) ? 1 : 0;
+    delayMicroseconds(50);
+  }
+  return ones;
+}
+
 void setup() {
   pinMode(SD_CS_PIN, OUTPUT);
   digitalWrite(SD_CS_PIN, HIGH);
+  delay(500);                      // let the module power up
+
+  // MISO line test (SPI not enabled yet)
+  digitalWrite(SD_CS_PIN, HIGH);
+  R[16] = sampleMiso(INPUT_PULLUP);
+  R[17] = sampleMiso(INPUT_PULLDOWN);
+  digitalWrite(SD_CS_PIN, LOW);
+  R[18] = sampleMiso(INPUT_PULLUP);
+  R[19] = sampleMiso(INPUT_PULLDOWN);
+  digitalWrite(SD_CS_PIN, HIGH);
+  pinMode(SD_MISO_PIN, INPUT);
   SPI.setMOSI(SD_MOSI_PIN);
   SPI.setMISO(SD_MISO_PIN);
   SPI.setSCLK(SD_SCK_PIN);
