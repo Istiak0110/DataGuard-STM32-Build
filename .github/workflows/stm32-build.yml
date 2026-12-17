@@ -3,7 +3,7 @@ name: DataGuard STM32F103C8 compile
 on:
   workflow_dispatch:
   push:
-    branches: [main, add-oled-display]
+    branches: [main, add-recovery-uart]
 
 jobs:
   build:
@@ -12,6 +12,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Test recovery logic
+        run: |
+          g++ -std=gnu++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -I tests/recovery/stubs tests/recovery/recovery_test.cpp -o recovery_test
+          ./recovery_test
 
       - name: Install Arduino CLI
         uses: arduino/setup-arduino-cli@v2
@@ -53,7 +59,7 @@ jobs:
       - name: Upload DataGuard firmware
         uses: actions/upload-artifact@v4
         with:
-          name: DataGuard-v0.8.0-STM32F103C8
+          name: DataGuard-v0.9.0-STM32F103C8
           path: build/
           if-no-files-found: error
           retention-days: 30

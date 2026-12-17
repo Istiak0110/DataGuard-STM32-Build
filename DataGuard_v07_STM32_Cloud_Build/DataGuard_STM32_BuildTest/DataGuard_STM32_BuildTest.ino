@@ -1,10 +1,11 @@
 
 // ============================================================
-// DataGuard v0.8.0
+// DataGuard v0.9.0
 // STM32F103C8T6 Blue Pill
 // Binary CRC32 Data Logger
 // LED Diagnostics + Explicit SPI Configuration
-// SSD1306 OLED Status Display
+// SSD1306 OLED Status Display + UART Text Output
+// Recovery flags damaged records and gaps, then resumes
 // ============================================================
 
 #include <Arduino.h>
@@ -41,6 +42,10 @@
 // SCL  -> PB6
 // SDA  -> PB7
 
+// UART text output (optional), 115200 baud:
+// PA9  -> CP2102 RXD
+// GND  -> CP2102 GND
+
 // Onboard Green LED:
 // PC13 (Active LOW)
 
@@ -66,7 +71,15 @@ static const uint8_t OLED_HEIGHT = 64;
 // Samples to wait before looking for a missing OLED again.
 static const uint32_t OLED_RETRY_SAMPLES = 4UL;
 
+// The default Serial of this board is USART2 on PA2,
+// so USART1 is selected by its pins. RX is not used.
+static const uint32_t UART_TX_PIN = PA9;
+static const uint32_t UART_RX_PIN = PA10;
+static const uint32_t UART_BAUD = 115200UL;
+
 static DHT dht(DHT_DATA_PIN, DHT22);
+
+static Uart uartLog(UART_RX_PIN, UART_TX_PIN);
 
 static Adafruit_SSD1306 oled(
   OLED_WIDTH,
@@ -88,6 +101,16 @@ static uint32_t missedDeadlines = 0;
 static uint32_t nextDeadline = 0;
 
 static char activeFile[13];
+
+// Recovery results, counted once at startup.
+
+static uint8_t segmentsFound = 0;
+static uint8_t missingFiles = 0;
+static uint32_t goodRecords = 0;
+static uint32_t damagedRecords = 0;
+static uint32_t missingIds = 0;
+static uint32_t duplicateIds = 0;
+static uint32_t partialTails = 0;
 
 static uint8_t diagnosticStage = 1;
 
@@ -188,7 +211,7 @@ static void startDisplay() {
   oled.setTextColor(SSD1306_WHITE);
   oled.setTextSize(1);
   oled.setCursor(0, 0);
-  oled.println(F("DataGuard v0.8.0"));
+  oled.println(F("DataGuard v0.9.0"));
   oled.println(F("Starting..."));
 
   flushDisplay();
@@ -251,8 +274,22 @@ static void showReading(
 
   oled.setTextSize(1);
   oled.setCursor(0, 0);
-  oled.print(F("DataGuard  "));
-  oled.print(activeFile);
+
+  if (damagedRecords != 0 ||
+      missingIds != 0 ||
+      duplicateIds != 0) {
+
+    oled.print(activeFile);
+    oled.print(F("  Bad "));
+    oled.print(damagedRecords);
+    oled.print(F(" Gap "));
+    oled.print(missingIds + duplicateIds);
+
+  } else {
+
+    oled.print(F("DataGuard  "));
+    oled.print(activeFile);
+  }
 
   oled.setTextSize(2);
   oled.setCursor(0, 12);
@@ -309,6 +346,11 @@ static void halt(const __FlashStringHelper *message) {
   delay(1000);
 
   while (true) {
+
+    uartLog.print(F("STOPPED at stage "));
+    uartLog.print(diagnosticStage);
+    uartLog.print(F(": "));
+    uartLog.println(message);
 
     for (uint8_t i = 0; i < diagnosticStage; i++) {
 
@@ -457,6 +499,10 @@ static void filenameFor(uint8_t idx, char *out) {
 // 9. EXISTING SEGMENT SCANNING
 // ============================================================
 
+// Damaged records and gaps are counted, never repaired or
+// deleted, and logging resumes after the highest used ID.
+// A read error still halts, because the last ID is unknown.
+
 static void scanSegment(const char *name) {
 
   File f = SD.open(name, FILE_READ);
@@ -473,27 +519,57 @@ static void scanSegment(const char *name) {
 
   for (uint32_t n = 0; n < count; ++n) {
 
-    if (f.read(rec, RECORD_SIZE) != RECORD_SIZE ||
-        !validRecord(rec)) {
+    if (f.read(rec, RECORD_SIZE) != RECORD_SIZE) {
 
       f.close();
 
-      halt(F("Damaged complete record"));
+      halt(F("Cannot read existing segment"));
     }
 
-    if (lastId == MAX_U32 ||
-        get32(rec + 8) != lastId + 1UL) {
+    if (lastId == MAX_U32) {
 
       f.close();
 
-      halt(F("Sequence gap or duplicate"));
+      halt(F("Sequence exhausted"));
     }
 
-    lastId = get32(rec + 8);
+    const uint32_t expectedId = lastId + 1UL;
+
+    if (!validRecord(rec)) {
+
+      // The damaged record keeps its ID, so no later
+      // record can reuse it.
+
+      ++damagedRecords;
+
+      lastId = expectedId;
+
+      continue;
+    }
+
+    const uint32_t id = get32(rec + 8);
+
+    ++goodRecords;
+
+    if (id < expectedId) {
+
+      ++duplicateIds;
+
+      continue;
+    }
+
+    missingIds += id - expectedId;
+
+    lastId = id;
   }
 
   // Any incomplete trailing bytes are preserved
   // in the original segment.
+
+  if (length % RECORD_SIZE != 0) {
+
+    ++partialTails;
+  }
 
   f.close();
 }
@@ -506,7 +582,7 @@ static void recover() {
 
   lastId = 0;
 
-  uint8_t nextIndex = MAX_SEGMENTS;
+  uint8_t nextIndex = 0;
 
   char name[13];
 
@@ -516,30 +592,23 @@ static void recover() {
 
     if (!SD.exists(name)) {
 
-      nextIndex = i;
-      break;
+      continue;
     }
+
+    missingFiles += i - nextIndex;
+
+    nextIndex = (uint8_t)(i + 1);
+
+    ++segmentsFound;
 
     scanSegment(name);
   }
 
+  // Always continue after the highest existing file.
+
   if (nextIndex == MAX_SEGMENTS) {
 
     halt(F("Segment limit reached"));
-  }
-
-  for (
-    uint8_t i = (uint8_t)(nextIndex + 1);
-    i < MAX_SEGMENTS;
-    ++i
-  ) {
-
-    filenameFor(i, name);
-
-    if (SD.exists(name)) {
-
-      halt(F("Segment numbering gap"));
-    }
   }
 
   if (lastId == MAX_U32) {
@@ -557,6 +626,29 @@ static void recover() {
   }
 
   out.close();
+}
+
+static void printRecovery() {
+
+  uartLog.print(F("Recovery: files "));
+  uartLog.print(segmentsFound);
+  uartLog.print(F(", good records "));
+  uartLog.print(goodRecords);
+  uartLog.print(F(", damaged "));
+  uartLog.print(damagedRecords);
+  uartLog.print(F(", missing IDs "));
+  uartLog.print(missingIds);
+  uartLog.print(F(", duplicate IDs "));
+  uartLog.print(duplicateIds);
+  uartLog.print(F(", partial tails "));
+  uartLog.print(partialTails);
+  uartLog.print(F(", missing files "));
+  uartLog.println(missingFiles);
+
+  uartLog.print(F("Logging to "));
+  uartLog.print(activeFile);
+  uartLog.print(F(", next ID "));
+  uartLog.println(lastId + 1UL);
 }
 
 // ============================================================
@@ -645,6 +737,11 @@ void setup() {
 
   digitalWrite(DIAG_LED, LOW);
 
+  uartLog.begin(UART_BAUD);
+
+  uartLog.println();
+  uartLog.println(F("DataGuard v0.9.0"));
+
   // ----------------------------------------------------------
   // STAGE 1: CRC32 SELF-TEST
   // ----------------------------------------------------------
@@ -711,6 +808,8 @@ void setup() {
 
   recover();
 
+  printRecovery();
+
   // ----------------------------------------------------------
   // STAGE 4: NORMAL RUNTIME
   // ----------------------------------------------------------
@@ -762,6 +861,11 @@ void loop() {
 
     ++sensorErrors;
 
+    uartLog.print(F("DHT22 read failed, errors "));
+    uartLog.print(sensorErrors);
+    uartLog.print(F(" of "));
+    uartLog.println(attempts);
+
     showReading(false, 0.0f, 0.0f);
 
     return;
@@ -798,9 +902,18 @@ void loop() {
 
   // The record is already safe on the card here.
 
+  uartLog.print(F("ID "));
+  uartLog.print(id);
+  uartLog.print(F("  T "));
+  uartLog.print(temperature, 1);
+  uartLog.print(F(" C  H "));
+  uartLog.print(humidity, 1);
+  uartLog.print(F(" %  saved "));
+  uartLog.println(activeFile);
+
   showReading(true, temperature, humidity);
 }
 
 // ============================================================
-// END OF DATAGUARD v0.8.0
+// END OF DATAGUARD v0.9.0
 // ============================================================
