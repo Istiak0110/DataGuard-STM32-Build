@@ -11,6 +11,11 @@ using Bytes = std::vector<uint8_t>;
 
 inline bool fakeReadError = false;
 
+// Power cut test: after this many more bytes are written the
+// power fails. Only those bytes reach the card. -1 = off.
+struct PowerCut {};
+inline long fakeCutAfterBytes = -1;
+
 struct File {
   Bytes *data = nullptr;
   uint32_t position = 0;
@@ -34,9 +39,18 @@ struct File {
   }
 
   size_t write(const uint8_t *in, size_t count) {
+    bool cut = false;
+    if (fakeCutAfterBytes >= 0) {
+      if (count >= (size_t)fakeCutAfterBytes) {
+        count = (size_t)fakeCutAfterBytes;
+        cut = true;
+      }
+      fakeCutAfterBytes -= (long)count;
+    }
     if (position + count > data->size()) data->resize(position + count);
     std::copy_n(in, count, data->begin() + position);
     position += (uint32_t)count;
+    if (cut) throw PowerCut{};
     return count;
   }
 };

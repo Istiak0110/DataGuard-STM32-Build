@@ -16,6 +16,7 @@ struct Halted {};
 
 inline uint32_t fakeMillis = 0;
 inline uint32_t millis() { return fakeMillis; }
+inline uint32_t micros() { return fakeMillis * 1000UL; }
 
 // halt() ends every blink cycle with delay(2000).
 inline void delay(uint32_t ms) {
@@ -47,4 +48,5 @@ struct Print {
 struct Uart : Print {
   Uart(uint32_t, uint32_t) {}
   void begin(unsigned long) {}
+  void flush() {}
 };

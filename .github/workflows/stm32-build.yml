@@ -3,7 +3,7 @@ name: DataGuard STM32F103C8 compile
 on:
   workflow_dispatch:
   push:
-    branches: [main, add-recovery-uart]
+    branches: [main, add-recovery-uart, add-sync-policy]
 
 jobs:
   build:
@@ -13,11 +13,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Test recovery logic
+      - name: Test recovery and saving, per-record policy
         run: |
           g++ -std=gnu++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -I tests/recovery/stubs tests/recovery/recovery_test.cpp -o recovery_test
-          ./recovery_test
+            -DDG_SAVE_EVERY=1 \
+            -I tests/recovery/stubs tests/recovery/recovery_test.cpp -o recovery_test_1
+          ./recovery_test_1
+
+      - name: Test recovery and saving, periodic policy (every 10)
+        run: |
+          g++ -std=gnu++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -DDG_SAVE_EVERY=10 \
+            -I tests/recovery/stubs tests/recovery/recovery_test.cpp -o recovery_test_10
+          ./recovery_test_10
+
+      - name: Make periodic sketch copy (only SAVE_EVERY changes)
+        run: |
+          SRC=DataGuard_v07_STM32_Cloud_Build/DataGuard_STM32_BuildTest
+          DST=variant_every_10/DataGuard_STM32_BuildTest
+          mkdir -p variant_every_10
+          cp -r "$SRC" "$DST"
+          sed -i 's/^#define DG_SAVE_EVERY 1$/#define DG_SAVE_EVERY 10/' "$DST/DataGuard_STM32_BuildTest.ino"
+          test "$(grep -c '^#define DG_SAVE_EVERY 10$' "$DST/DataGuard_STM32_BuildTest.ino")" -eq 1
+          test "$(grep -c '^#define DG_SAVE_EVERY 1$' "$DST/DataGuard_STM32_BuildTest.ino")" -eq 0
+          # Exactly one line may differ from the per-record sketch.
+          CHANGED=$(diff "$SRC/DataGuard_STM32_BuildTest.ino" "$DST/DataGuard_STM32_BuildTest.ino" | grep -c '^>' || true)
+          echo "Changed lines: $CHANGED"
+          test "$CHANGED" -eq 1
 
       - name: Install Arduino CLI
         uses: arduino/setup-arduino-cli@v2
@@ -37,32 +59,56 @@ jobs:
         run: |
           arduino-cli lib install "SD" "DHT sensor library" "Adafruit Unified Sensor" "Adafruit GFX Library" "Adafruit SSD1306"
 
-      - name: Compile DataGuard STM32 logger
+      - name: Compile per-record firmware (SAVE_EVERY 1)
         run: |
           arduino-cli compile \
             --fqbn STMicroelectronics:stm32:GenF1:pnum=GENERIC_F103C8TX \
             --verbose \
-            --output-dir build \
+            --output-dir build_per_record \
             DataGuard_v07_STM32_Cloud_Build/DataGuard_STM32_BuildTest
+
+      - name: Compile periodic firmware (SAVE_EVERY 10)
+        run: |
+          arduino-cli compile \
+            --fqbn STMicroelectronics:stm32:GenF1:pnum=GENERIC_F103C8TX \
+            --verbose \
+            --output-dir build_every_10 \
+            variant_every_10/DataGuard_STM32_BuildTest
 
       - name: Check compiled firmware
         run: |
-          ls -lh build/
-          BIN="build/DataGuard_STM32_BuildTest.ino.bin"
-          test -f "$BIN"
-          SIZE=$(stat -c%s "$BIN")
-          echo "Firmware size: $SIZE bytes"
-          test "$SIZE" -gt 0
-          test "$SIZE" -le 65536
-          sha256sum "$BIN"
+          for DIR in build_per_record build_every_10; do
+            BIN="$DIR/DataGuard_STM32_BuildTest.ino.bin"
+            test -f "$BIN"
+            SIZE=$(stat -c%s "$BIN")
+            echo "$DIR firmware size: $SIZE bytes"
+            test "$SIZE" -gt 0
+            test "$SIZE" -le 65536
+          done
+          cp build_per_record/DataGuard_STM32_BuildTest.ino.bin build_per_record/DataGuard_v0.10.0_per_record.bin
+          cp build_every_10/DataGuard_STM32_BuildTest.ino.bin build_every_10/DataGuard_v0.10.0_every_10.bin
+          sha256sum build_per_record/DataGuard_v0.10.0_per_record.bin build_every_10/DataGuard_v0.10.0_every_10.bin
+          # The two firmwares must not be identical.
+          if cmp -s build_per_record/DataGuard_v0.10.0_per_record.bin build_every_10/DataGuard_v0.10.0_every_10.bin; then
+            echo "Both firmwares are identical"
+            exit 1
+          fi
 
-      - name: Upload DataGuard firmware
+      - name: Upload per-record firmware
         uses: actions/upload-artifact@v4
         with:
-          name: DataGuard-v0.9.0-STM32F103C8
-          path: build/
+          name: DataGuard-v0.10.0-per-record-STM32F103C8
+          path: build_per_record/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload periodic firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: DataGuard-v0.10.0-every-10-STM32F103C8
+          path: build_every_10/
           if-no-files-found: error
           retention-days: 30
 
       - name: Build completed
-        run: echo "DataGuard STM32 binary logger compiled"
+        run: echo "DataGuard STM32 binary logger compiled, both save policies"

@@ -1,11 +1,12 @@
 
 // ============================================================
-// DataGuard v0.9.0
+// DataGuard v0.10.0
 // STM32F103C8T6 Blue Pill
 // Binary CRC32 Data Logger
 // LED Diagnostics + Explicit SPI Configuration
 // SSD1306 OLED Status Display + UART Text Output
 // Recovery flags damaged records and gaps, then resumes
+// Save policy: per-record or periodic (SAVE_EVERY)
 // ============================================================
 
 #include <Arduino.h>
@@ -50,6 +51,25 @@
 // PC13 (Active LOW)
 
 static const uint32_t SAMPLE_MS = 2500UL;
+
+// Save policy: how many records wait in RAM before one
+// verified save to the card.
+// 1  = per-record saving, every reading is saved at once.
+// 10 = periodic saving, one save every 10 readings (25 s).
+// The CI build makes one firmware for each value by
+// changing only the number on the #define line below.
+
+#ifndef DG_SAVE_EVERY
+#define DG_SAVE_EVERY 1
+#endif
+
+static const uint8_t SAVE_EVERY = DG_SAVE_EVERY;
+
+static_assert(
+  DG_SAVE_EVERY >= 1 && DG_SAVE_EVERY <= 50,
+  "DG_SAVE_EVERY must be 1 to 50"
+);
+
 static const uint8_t RECORD_SIZE = 32;
 static const uint8_t MAX_SEGMENTS = 20;
 static const uint32_t MAX_U32 = 0xFFFFFFFFUL;
@@ -113,6 +133,20 @@ static uint32_t duplicateIds = 0;
 static uint32_t partialTails = 0;
 
 static uint8_t diagnosticStage = 1;
+
+// Records built but not yet on the card. lastId above counts
+// only records that are saved and verified.
+
+static uint8_t pending[SAVE_EVERY][RECORD_SIZE];
+static uint8_t pendingCount = 0;
+
+// Timing results, also readable over SWD without UART.
+
+static uint32_t recoveryMs = 0;
+static uint32_t readyMs = 0;
+static uint32_t lastSaveUs = 0;
+static uint32_t maxSaveUs = 0;
+static uint32_t savesDone = 0;
 
 static bool oledReady = false;
 static uint8_t oledAddress = 0;
@@ -211,8 +245,10 @@ static void startDisplay() {
   oled.setTextColor(SSD1306_WHITE);
   oled.setTextSize(1);
   oled.setCursor(0, 0);
-  oled.println(F("DataGuard v0.9.0"));
+  oled.println(F("DataGuard v0.10.0"));
   oled.println(F("Starting..."));
+  oled.print(F("Save every "));
+  oled.println(SAVE_EVERY);
 
   flushDisplay();
 }
@@ -316,6 +352,14 @@ static void showReading(
   oled.setCursor(0, 48);
   oled.print(F("Saved "));
   oled.print(lastId);
+
+  if (SAVE_EVERY > 1) {
+
+    oled.print(F(" Wait "));
+    oled.print(pendingCount);
+    oled.print(F("/"));
+    oled.print(SAVE_EVERY);
+  }
 
   oled.setCursor(0, 56);
   oled.print(F("Err "));
@@ -652,13 +696,20 @@ static void printRecovery() {
 }
 
 // ============================================================
-// 11. VERIFIED RECORD APPEND
+// 11. VERIFIED BATCH APPEND (UPDATED IN v0.10.0)
 // ============================================================
 
-static void appendRecord(
-  const uint8_t *record,
-  uint32_t expectedId
+// Writes count records in one open/write/close, then reads
+// every one back. With SAVE_EVERY 1 this is the same single
+// record append as v0.9.0.
+
+static void appendRecords(
+  const uint8_t *records,
+  uint8_t count,
+  uint32_t firstId
 ) {
+
+  const uint32_t bytes = (uint32_t)count * RECORD_SIZE;
 
   File out = SD.open(activeFile, FILE_WRITE);
 
@@ -670,7 +721,7 @@ static void appendRecord(
   uint32_t offset = out.size();
 
   if (offset % RECORD_SIZE != 0 ||
-      offset > MAX_U32 - RECORD_SIZE) {
+      offset > MAX_U32 - bytes) {
 
     out.close();
 
@@ -684,16 +735,16 @@ static void appendRecord(
     halt(F("Append seek failed"));
   }
 
-  size_t written = out.write(record, RECORD_SIZE);
+  size_t written = out.write(records, bytes);
 
   out.close();
 
-  if (written != RECORD_SIZE) {
+  if (written != bytes) {
 
     halt(F("Short write"));
   }
 
-  // Read back the newly written record.
+  // Read back every newly written record.
 
   File in = SD.open(activeFile, FILE_READ);
 
@@ -702,7 +753,7 @@ static void appendRecord(
     halt(F("Readback open failed"));
   }
 
-  if (in.size() != offset + RECORD_SIZE ||
+  if (in.size() != offset + bytes ||
       !in.seek(offset)) {
 
     in.close();
@@ -712,17 +763,62 @@ static void appendRecord(
 
   uint8_t readback[RECORD_SIZE];
 
-  int received = in.read(readback, RECORD_SIZE);
+  for (uint8_t i = 0; i < count; ++i) {
+
+    const uint8_t *record =
+      records + (uint32_t)i * RECORD_SIZE;
+
+    int received = in.read(readback, RECORD_SIZE);
+
+    if (received != RECORD_SIZE ||
+        memcmp(record, readback, RECORD_SIZE) != 0 ||
+        !validRecord(readback) ||
+        get32(readback + 8) != firstId + i) {
+
+      in.close();
+
+      halt(F("Readback or CRC mismatch"));
+    }
+  }
 
   in.close();
+}
 
-  if (received != RECORD_SIZE ||
-      memcmp(record, readback, RECORD_SIZE) != 0 ||
-      !validRecord(readback) ||
-      get32(readback + 8) != expectedId) {
+// Saves all waiting records and times the save.
 
-    halt(F("Readback or CRC mismatch"));
+static void saveWaiting() {
+
+  const uint32_t firstId = lastId + 1UL;
+
+  const uint32_t started = micros();
+
+  appendRecords(&pending[0][0], pendingCount, firstId);
+
+  lastSaveUs = micros() - started;
+
+  if (lastSaveUs > maxSaveUs) {
+
+    maxSaveUs = lastSaveUs;
   }
+
+  ++savesDone;
+
+  // Advance the sequence only after the whole batch
+  // is verified on the card.
+
+  lastId += pendingCount;
+
+  pendingCount = 0;
+
+  uartLog.print(F("saved "));
+  uartLog.print(firstId);
+  uartLog.print(F(".."));
+  uartLog.print(lastId);
+  uartLog.print(F(" to "));
+  uartLog.print(activeFile);
+  uartLog.print(F(" in "));
+  uartLog.print(lastSaveUs);
+  uartLog.println(F(" us"));
 }
 
 // ============================================================
@@ -740,7 +836,18 @@ void setup() {
   uartLog.begin(UART_BAUD);
 
   uartLog.println();
-  uartLog.println(F("DataGuard v0.9.0"));
+  uartLog.println(F("DataGuard v0.10.0"));
+
+  if (SAVE_EVERY == 1) {
+
+    uartLog.println(F("Policy: per-record, save every 1 record"));
+
+  } else {
+
+    uartLog.print(F("Policy: periodic, save every "));
+    uartLog.print(SAVE_EVERY);
+    uartLog.println(F(" records"));
+  }
 
   // ----------------------------------------------------------
   // STAGE 1: CRC32 SELF-TEST
@@ -806,7 +913,14 @@ void setup() {
 
   diagnosticStage = 3;
 
+  // Recovery time: from the card being ready until the
+  // next segment exists and logging can start.
+
+  const uint32_t recoveryStart = millis();
+
   recover();
+
+  recoveryMs = millis() - recoveryStart;
 
   printRecovery();
 
@@ -815,6 +929,14 @@ void setup() {
   // ----------------------------------------------------------
 
   diagnosticStage = 4;
+
+  readyMs = millis();
+
+  uartLog.print(F("Recovery time "));
+  uartLog.print(recoveryMs);
+  uartLog.print(F(" ms, logging from "));
+  uartLog.print(readyMs);
+  uartLog.println(F(" ms after reset"));
 
   nextDeadline = millis() + SAMPLE_MS;
 
@@ -871,36 +993,31 @@ void loop() {
     return;
   }
 
-  // Prevent sequence overflow.
+  // Prevent sequence overflow. Waiting records already
+  // own the IDs after lastId.
 
-  if (lastId == MAX_U32) {
+  if (MAX_U32 - lastId <= (uint32_t)pendingCount) {
 
     halt(F("Sequence exhausted"));
   }
 
-  uint32_t id = lastId + 1UL;
+  const uint32_t id = lastId + pendingCount + 1UL;
 
-  uint8_t record[RECORD_SIZE];
-
-  // Build the binary data record.
+  // Build the binary data record in the waiting buffer.
 
   buildRecord(
-    record,
+    pending[pendingCount],
     id,
     now,
     (int16_t)roundf(temperature * 10.0f),
     (uint16_t)roundf(humidity * 10.0f)
   );
 
-  // Write and verify the record.
+  ++pendingCount;
 
-  appendRecord(record, id);
-
-  // Advance sequence only after successful verification.
-
-  lastId = id;
-
-  // The record is already safe on the card here.
+  // The record exists only in RAM here. The line is fully
+  // sent before any save starts, so the laptop log also
+  // lists the records that a power cut destroys.
 
   uartLog.print(F("ID "));
   uartLog.print(id);
@@ -908,12 +1025,23 @@ void loop() {
   uartLog.print(temperature, 1);
   uartLog.print(F(" C  H "));
   uartLog.print(humidity, 1);
-  uartLog.print(F(" %  saved "));
-  uartLog.println(activeFile);
+  uartLog.print(F(" %  waiting "));
+  uartLog.print(pendingCount);
+  uartLog.print(F(" of "));
+  uartLog.println(SAVE_EVERY);
+  uartLog.flush();
+
+  // Write and verify when the batch is full. With
+  // SAVE_EVERY 1 this happens for every record.
+
+  if (pendingCount == SAVE_EVERY) {
+
+    saveWaiting();
+  }
 
   showReading(true, temperature, humidity);
 }
 
 // ============================================================
-// END OF DATAGUARD v0.9.0
+// END OF DATAGUARD v0.10.0
 // ============================================================
